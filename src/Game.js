@@ -1,11 +1,12 @@
 import * as THREE from 'three';
-import nipplejs from 'nipplejs';
 import { World } from './World.js';
 import { Player } from './Player.js';
 import { CombatSystem } from './CombatSystem.js';
 import { AudioManager } from './AudioManager.js';
 import { SpellProjectile, getSpellConfig } from './Spells.js';
 import { UIManager } from './UIManager.js';
+import { InputManager } from './InputManager.js';
+import { CameraController } from './CameraController.js';
 
 export class Game {
     constructor(audioCtx) {
@@ -25,10 +26,9 @@ export class Game {
         this.renderer.shadowMap.enabled = true;
         this.container.appendChild(this.renderer.domElement);
 
-        // Inputs
+        // Inputs (populated by InputManager)
         this.inputs = { x: 0, y: 0, magic: false };
         this.raycaster = new THREE.Raycaster();
-        this.setupInputs();
 
         // Subsystems
         this.audioManager = new AudioManager(audioCtx);
@@ -37,28 +37,20 @@ export class Game {
         this.combatSystem = new CombatSystem(this.scene, this.player, this.audioManager);
         this.uiManager = new UIManager(this.player, this.combatSystem);
 
+        // Camera controller (handles orbit & compass)
+        this.cameraController = new CameraController(this.camera, this.player.mesh);
+
+        // Input manager (joystick, keyboard, pointer)
+        this.inputManager = new InputManager(this, this.renderer, this.cameraController);
+
         this.clock = new THREE.Clock();
         this.gameState = 'ROAMING'; // ROAMING, BATTLE, MENU
         this.messageTimer = null;
         
         this.roamingProjectiles = [];
-        
-        this.cameraState = {
-            radius: 12,
-            theta: Math.PI,
-            phi: Math.PI * 0.35,
-            target: new THREE.Vector3()
-        };
-        
-        this.inputState = {
-            down: false,
-            startX: 0,
-            startY: 0,
-            lastX: 0,
-            lastY: 0,
-            isDragging: false,
-            startTime: 0
-        };
+
+        // removed cameraState (now handled in CameraController)
+        // removed inputState (now handled in InputManager)
     }
 
     async start() {
@@ -77,116 +69,15 @@ export class Game {
         this.world.generate();
         this.player.mesh.position.y = this.world.getHeight(0, 0);
 
+        // Ensure camera follows the loaded player
+        if (this.cameraController) {
+            this.cameraController.setTarget(this.player.mesh);
+        }
+
         this.loop();
     }
 
-    setupInputs() {
-        // Touch Joystick
-        const manager = nipplejs.create({
-            zone: document.getElementById('zone-nipple'),
-            mode: 'static',
-            position: { left: '50%', top: '50%' },
-            color: 'white'
-        });
-
-        manager.on('move', (evt, data) => {
-            const angle = data.angle.radian;
-            const force = Math.min(data.force, 1.0);
-            this.inputs.x = Math.cos(angle) * force;
-            this.inputs.y = Math.sin(angle) * force;
-        });
-
-        manager.on('end', () => {
-            this.inputs.x = 0;
-            this.inputs.y = 0;
-        });
-
-        // Keyboard
-        window.addEventListener('keydown', (e) => {
-            if (e.key === 'w') this.inputs.y = 1;
-            if (e.key === 's') this.inputs.y = -1;
-            if (e.key === 'a') this.inputs.x = -1;
-            if (e.key === 'd') this.inputs.x = 1;
-        });
-
-        window.addEventListener('keyup', (e) => {
-            if (['w','s'].includes(e.key)) this.inputs.y = 0;
-            if (['a','d'].includes(e.key)) this.inputs.x = 0;
-        });
-
-        // UI Buttons
-        const spellMenu = document.getElementById('spell-menu');
-        const actionBtn = document.getElementById('action-btn');
-
-        actionBtn.addEventListener('click', (e) => {
-            e.stopPropagation(); // Prevent affecting other inputs
-            if (this.gameState === 'ROAMING' || this.gameState === 'BATTLE') {
-                spellMenu.classList.toggle('active');
-            }
-        });
-
-        document.querySelectorAll('.element-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const el = btn.dataset.el;
-                this.handleSpellCast(el);
-                spellMenu.classList.remove('active');
-            });
-        });
-        
-        // Close menu if clicking outside
-        document.addEventListener('click', (e) => {
-           if(!e.target.closest('#spell-menu') && !e.target.closest('#action-btn')) {
-               spellMenu.classList.remove('active');
-           } 
-        });
-
-        // Pointer Events for Camera & Interaction
-        const dom = this.renderer.domElement;
-        
-        dom.addEventListener('pointerdown', (e) => {
-            this.inputState.down = true;
-            this.inputState.startX = e.clientX;
-            this.inputState.startY = e.clientY;
-            this.inputState.lastX = e.clientX;
-            this.inputState.lastY = e.clientY;
-            this.inputState.startTime = Date.now();
-            this.inputState.isDragging = false;
-        });
-
-        dom.addEventListener('pointermove', (e) => {
-            if (!this.inputState.down) return;
-
-            const dx = e.clientX - this.inputState.lastX;
-            const dy = e.clientY - this.inputState.lastY;
-            
-            // Check drag threshold
-            const dist = Math.sqrt((e.clientX - this.inputState.startX)**2 + (e.clientY - this.inputState.startY)**2);
-            if (dist > 5) this.inputState.isDragging = true;
-
-            if (this.inputState.isDragging) {
-                // Rotate Camera
-                const sensitivity = 0.005;
-                this.cameraState.theta -= dx * sensitivity;
-                this.cameraState.phi -= dy * sensitivity;
-                
-                // Clamp elevation
-                this.cameraState.phi = Math.max(0.1, Math.min(Math.PI / 2 - 0.1, this.cameraState.phi));
-            }
-
-            this.inputState.lastX = e.clientX;
-            this.inputState.lastY = e.clientY;
-        });
-
-        dom.addEventListener('pointerup', (e) => {
-            this.inputState.down = false;
-            
-            // Tap Detection
-            if (!this.inputState.isDragging && (Date.now() - this.inputState.startTime) < 300) {
-                this.handleTap(e.clientX, e.clientY);
-            }
-        });
-    }
+    // removed setupInputs() {} – now handled by InputManager
 
     handleTap(x, y) {
         // Prevent click if clicking UI
@@ -299,31 +190,7 @@ export class Game {
         this.roamingProjectiles.push(proj);
     }
 
-    updateCamera() {
-        // Orbit Camera
-        const playerPos = this.player.mesh.position;
-        const center = new THREE.Vector3(playerPos.x, playerPos.y + 1.5, playerPos.z);
-        
-        this.cameraState.target.lerp(center, 0.1);
-
-        const r = this.cameraState.radius;
-        const theta = this.cameraState.theta;
-        const phi = this.cameraState.phi;
-
-        const x = r * Math.sin(phi) * Math.sin(theta);
-        const y = r * Math.cos(phi);
-        const z = r * Math.sin(phi) * Math.cos(theta);
-
-        this.camera.position.copy(this.cameraState.target).add(new THREE.Vector3(x, y, z));
-        this.camera.lookAt(this.cameraState.target);
-
-        // Compass update
-        const playerForward = new THREE.Vector3(0,0,-1).applyQuaternion(this.player.mesh.quaternion);
-        // Calculate angle relative to North (Negative Z)
-        const angle = Math.atan2(playerForward.x, playerForward.z);
-        const compassArrow = document.getElementById('compass-arrow');
-        compassArrow.style.transform = `translate(-50%, -100%) rotate(${-angle}rad)`;
-    }
+    // removed updateCamera() {} – now handled by CameraController
 
     // removed updateUI() {} – HUD updates now handled by UIManager.update()
 
@@ -416,7 +283,11 @@ export class Game {
         }
 
         this.uiManager.update(this.gameState, this.combatSystem);
-        this.updateCamera();
+
+        if (this.cameraController) {
+            this.cameraController.update();
+        }
+
         this.renderer.render(this.scene, this.camera);
     }
 
